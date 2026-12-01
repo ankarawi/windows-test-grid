@@ -500,8 +500,8 @@ try {
         $destWorkerMq5 = Join-Path $expertsDir 'worker.mq5'
         Copy-Item -LiteralPath $workerMq5Src -Destination $destWorkerMq5 -Force
 
-        # Deploy companion directories to Experts and Include (SourceParts, Include, Core, src)
-        foreach ($compName in @('SourceParts', 'Include', 'Core', 'src')) {
+        # Deploy companion directories to Experts and Include (SourceParts, Include, Core, src, UI)
+        foreach ($compName in @('SourceParts', 'Include', 'Core', 'src', 'UI', 'ui')) {
             $srcComp = Join-Path $payload $compName
             if (-not (Test-Path $srcComp -PathType Container) -and (Test-Path (Join-Path $payloadInclude $compName) -PathType Container)) {
                 $srcComp = Join-Path $payloadInclude $compName
