@@ -285,6 +285,24 @@ try {
     Get-ChildItem -Path (Join-Path $baseMt5 'MQL5') -Filter '*.mq5' -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     Write-Host "[GRID] MT5_INSTALLED"
 
+    # Ensure MetaQuotes ONNX runtime DLL is installed for ONNX EAs (prevents Core 1 error 126)
+    $mqMlDir = 'C:\ProgramData\MetaQuotes\ML'
+    $mqOnnxDll = Join-Path $mqMlDir 'onnxruntime.dll'
+    if (-not (Test-Path $mqOnnxDll -PathType Leaf)) {
+        New-Item -ItemType Directory -Force -Path $mqMlDir | Out-Null
+        $onnxPkg = Join-Path $root 'ml_onnx_cpu.7z'
+        $onnxUrl = 'https://github.com/ankarawi/windows-test-grid/releases/download/ml-onnx-v1/ml_onnx_cpu.7z'
+        Write-Host "[GRID] Downloading MetaQuotes ONNX CPU runtime..."
+        & curl.exe -s -S -k -f -L --retry 2 --retry-delay 2 -o $onnxPkg $onnxUrl
+        if ((Test-Path $onnxPkg) -and ((Get-Item $onnxPkg).Length -gt 1000000)) {
+            & 7z x $onnxPkg "-o$mqMlDir" -y | Out-Null
+            Remove-Item -LiteralPath $onnxPkg -Force -ErrorAction SilentlyContinue
+            Write-Host "[GRID] ONNX_RUNTIME_DEPLOYED: $mqOnnxDll"
+        } else {
+            Write-Host "[GRID] WARN: Failed to download $onnxUrl"
+        }
+    }
+
     # DEPLOY BROKER SERVERS.DAT AND ACCOUNTS.DAT IF PRESENT IN PAYLOAD
     $payloadServers = Join-Path $payload 'servers.dat'
     if (Test-Path $payloadServers -PathType Leaf) {
