@@ -878,21 +878,31 @@ UseCloud=0
         Copy-Item -LiteralPath $firstEv -Destination (Join-Path $out 'identity_evidence.json') -Force
     }
 
-    # Collect all RD19797 result JSON files from Common/Files and all slot directories
+    # Collect all result JSON files and exported ML dataset CSVs from Common/Files and all slot directories
     $commonFilesDir = Join-Path $env:APPDATA 'MetaQuotes\Terminal\Common\Files'
     if (Test-Path $commonFilesDir) {
         Get-ChildItem -Path $commonFilesDir -Filter '*_result.json' -ErrorAction SilentlyContinue | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination $out -Force
             Write-Host "[GRID] COLLECTED_COMMON_RESULT: $($_.Name)"
         }
+        Get-ChildItem -Path $commonFilesDir -Filter '*_dataset.csv' -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $out -Force
+            Write-Host "[GRID] COLLECTED_COMMON_DATASET: $($_.Name) ($($_.Length) bytes)"
+        }
     }
-    # Check each slot's MQL5\Files directory specifically without recursive search on root
+    # Check each slot's MQL5\Files and Tester\files directories cleanly
     Get-ChildItem -Path $root -Filter "slot_*" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-        $slotFiles = Join-Path $_.FullName 'MQL5\Files'
-        if (Test-Path $slotFiles) {
-            Get-ChildItem -Path $slotFiles -Filter '*_result.json' -ErrorAction SilentlyContinue | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination $out -Force
-                Write-Host "[GRID] COLLECTED_SLOT_RESULT: $($_.Name)"
+        foreach ($relSub in @('MQL5\Files', 'Tester\files')) {
+            $slotFiles = Join-Path $_.FullName $relSub
+            if (Test-Path $slotFiles) {
+                Get-ChildItem -Path $slotFiles -Filter '*_result.json' -ErrorAction SilentlyContinue | ForEach-Object {
+                    Copy-Item -LiteralPath $_.FullName -Destination $out -Force
+                    Write-Host "[GRID] COLLECTED_SLOT_RESULT: $($_.Name)"
+                }
+                Get-ChildItem -Path $slotFiles -Filter '*_dataset.csv' -ErrorAction SilentlyContinue | ForEach-Object {
+                    Copy-Item -LiteralPath $_.FullName -Destination $out -Force
+                    Write-Host "[GRID] COLLECTED_SLOT_DATASET: $($_.Name) ($($_.Length) bytes)"
+                }
             }
         }
     }
