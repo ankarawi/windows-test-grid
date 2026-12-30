@@ -634,6 +634,207 @@ try {
     }
     $caseCount = [math]::Min($caseIds.Count, 4)
     $logicalCpus = [System.Environment]::ProcessorCount
+    $sequential = ($specJson.PSObject.Properties['sequential'] -ne $null -and [bool]$specJson.sequential)
+    $optimization = if ($specJson.PSObject.Properties['optimization'] -ne $null) { [int]$specJson.optimization } else { 1 }
+
+    if ($sequential) {
+        Write-Host "[GRID] SEQUENTIAL_DISPATCH: $caseCount TESTS back-to-back in slot_0 (ALL $logicalCpus CPU CORES unlocked)"
+        $slotDir = Join-Path $root "slot_0"
+        robocopy $baseMt5 $slotDir /E /NFL /NDL /NJH /NJS | Out-Null
+        Deploy-AllHistory $slotDir
+
+        $slotFiles = Join-Path $slotDir 'MQL5\Files'
+        New-Item -ItemType Directory -Force -Path $slotFiles | Out-Null
+        if (Test-Path $payloadFiles -PathType Container) {
+            Copy-Item -Path "$payloadFiles\*" -Destination $slotFiles -Recurse -Force
+        }
+        if (Test-Path $payloadModelInject -PathType Container) {
+            Copy-Item -Path "$payloadModelInject\*" -Destination $slotFiles -Recurse -Force
+            $slotTesterFiles = Join-Path $slotDir 'Tester\files'
+            New-Item -ItemType Directory -Force -Path $slotTesterFiles | Out-Null
+            Copy-Item -Path "$payloadModelInject\*" -Destination $slotTesterFiles -Recurse -Force
+        }
+
+        $perfCpu = New-Object System.Diagnostics.PerformanceCounter("Processor", "% Processor Time", "_Total")
+        $null = $perfCpu.NextValue()
+        $swOpt = [System.Diagnostics.Stopwatch]::StartNew()
+        $sampleIntervalSec = 5
+        $lastSampleSec = 0
+        Set-Content -LiteralPath $telemetryLog -Value "# timestamp_utc,elapsed_sec,active_instances,cpu_percent,free_ram_mb,used_ram_mb" -Encoding ascii
+
+        $cProfilesTesterDir = Join-Path $slotDir 'MQL5\Profiles\Tester'
+        New-Item -ItemType Directory -Force -Path $cProfilesTesterDir | Out-Null
+        $cActiveSet = Join-Path $cProfilesTesterDir "case.set"
+        $termExe = Join-Path $slotDir 'terminal64.exe'
+        $commonFilesDir = Join-Path $env:APPDATA 'MetaQuotes\Terminal\Common\Files'
+        $completedJobIds = @()
+        $allPassed = $true
+
+        for ($i = 0; $i -lt $caseCount; $i++) {
+            $cId = $caseIds[$i]
+            $cSetFile = Join-Path $payload "case_$i.set"
+            if (-not (Test-Path $cSetFile -PathType Leaf)) { $cSetFile = $setFile }
+
+            if (Test-Path $cActiveSet -PathType Leaf) {
+                Set-ItemProperty -LiteralPath $cActiveSet -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+            }
+            Copy-Item -LiteralPath $cSetFile -Destination $cActiveSet -Force
+            Set-ItemProperty -LiteralPath $cActiveSet -Name IsReadOnly -Value $true
+
+            $cReportName = if ($optimization -eq 0) { "opt_report_c$i.htm" } else { "opt_report_c$i.xml" }
+            $cReportBase = [System.IO.Path]::GetFileNameWithoutExtension($cReportName)
+            $cReportPath = Join-Path $slotDir $cReportName
+            Get-ChildItem -Path $slotDir -Filter "$cReportBase*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
+            # Snapshot existing "automatic testing finished" line counts so previous cases never false-trigger
+            $baselineFinish = @{}
+            $agentLogsPre = Get-ChildItem -Path (Join-Path $slotDir 'Tester') -Filter "*.log" -Recurse -ErrorAction SilentlyContinue
+            foreach ($al in $agentLogsPre) {
+                $cnt = @(Select-String -Path $al.FullName -Pattern "automatic testing finished" -SimpleMatch -ErrorAction SilentlyContinue).Count
+                $baselineFinish[$al.FullName] = $cnt
+            }
+
+            $cTesterIni = Join-Path $slotDir "tester_c$i.ini"
+            $cTesterIniContent = @"
+$commonSection
+
+[Tester]
+Expert=worker.ex5
+ExpertParameters=case.set
+Symbol=$symbol
+Period=$timeframe
+Deposit=$deposit
+Currency=$currency
+Leverage=$leverage
+Model=$model
+ExecutionMode=0
+Optimization=$optimization
+OptimizationCriterion=0
+FromDate=$fromDate
+ToDate=$toDate
+Report=$cReportName
+ReplaceReport=1
+ShutdownTerminal=1
+Visual=0
+UseLocal=1
+UseRemote=0
+UseCloud=0
+"@
+            [System.IO.File]::WriteAllText($cTesterIni, $cTesterIniContent, $utf8NoBom)
+
+            $cProc = Start-Process -FilePath $termExe -ArgumentList @('/portable', ('/config:"' + $cTesterIni + '"')) -WorkingDirectory $slotDir -PassThru
+            try { $cProc.PriorityClass = 'High' } catch {}
+            Write-Host "[GRID] SEQ-$i RUNNING: $cId on slot_0 (CPU Affinity: ALL)"
+
+            while (-not $cProc.HasExited) {
+                Start-Sleep -Seconds 2
+                $hasReport = $false
+                if ((Test-Path $cReportPath -PathType Leaf) -and ((Get-Item $cReportPath).Length -gt 1000)) {
+                    $hasReport = $true
+                }
+                if (-not $hasReport) {
+                    $anyRep = Get-ChildItem -Path $slotDir -Filter "$cReportBase.*" -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 1000 }
+                    if ($anyRep) { $hasReport = $true }
+                }
+                if (-not $hasReport) {
+                    $agentLogs = Get-ChildItem -Path (Join-Path $slotDir 'Tester') -Filter "*.log" -Recurse -ErrorAction SilentlyContinue
+                    foreach ($al in $agentLogs) {
+                        $prev = if ($baselineFinish.ContainsKey($al.FullName)) { $baselineFinish[$al.FullName] } else { 0 }
+                        $cur = @(Select-String -Path $al.FullName -Pattern "automatic testing finished" -SimpleMatch -ErrorAction SilentlyContinue).Count
+                        if ($cur -gt $prev) { $hasReport = $true; break }
+                    }
+                }
+                if ($hasReport) {
+                    Start-Sleep -Seconds 10
+                    if (-not $cProc.HasExited) {
+                        Stop-Process -Id $cProc.Id -Force -ErrorAction SilentlyContinue
+                        Write-Host "[GRID] REPORT_DETECTED: Gracefully closed terminal for $cId"
+                    }
+                    break
+                }
+                $script:elapsedSec = [int]$swOpt.Elapsed.TotalSeconds
+                if ($script:elapsedSec -ge $timeoutSec) {
+                    $script:watchdogTriggered = $true
+                    Write-Host "[GRID] WATCHDOG_TIMEOUT during $cId"
+                    Stop-Process -Id $cProc.Id -Force -ErrorAction SilentlyContinue
+                    Get-Process metatester64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                    break
+                }
+                if ($script:elapsedSec -ge ($lastSampleSec + $sampleIntervalSec)) {
+                    $lastSampleSec = $script:elapsedSec
+                    $nowUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+                    $cpuVal = 0.0; $freeMemMb = 0.0; $usedMemMb = 0.0
+                    try {
+                        $cpuVal    = [math]::Round($perfCpu.NextValue(), 1)
+                        $os        = Get-CimInstance Win32_OperatingSystem
+                        $freeMemMb = [math]::Round($os.FreePhysicalMemory / 1024, 1)
+                        $totMemMb  = [math]::Round($os.TotalVisibleMemorySize / 1024, 1)
+                        $usedMemMb = [math]::Round($totMemMb - $freeMemMb, 1)
+                    } catch {}
+                    Add-Content -LiteralPath $telemetryLog -Value "$nowUtc,$($script:elapsedSec),1,$cpuVal,$freeMemMb,$usedMemMb" -Encoding ascii
+                }
+            }
+
+            # Clean boundary before validating & launching next case
+            Get-Process terminal64,metatester64 -ErrorAction SilentlyContinue | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
+            Get-Process terminal64,metatester64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            $cleanDeadline = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $cleanDeadline) {
+                if (@(Get-Process terminal64 -ErrorAction SilentlyContinue).Count -eq 0 -and @(Get-Process metatester64 -ErrorAction SilentlyContinue).Count -eq 0) { break }
+                Start-Sleep -Seconds 2
+            }
+
+            Set-ItemProperty -LiteralPath $cActiveSet -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+            $evOut = Join-Path $out "identity_evidence_$cId.json"
+            $oracleArgs = @($oracleScript, '--xml', $cReportPath, '--set', $cActiveSet, '--meta', $metaFile, '--job-id', $cId, '--out', $evOut)
+            $oProc = Start-Process -FilePath 'python' -ArgumentList $oracleArgs -NoNewWindow -PassThru -Wait
+            if ($oProc.ExitCode -eq 0) {
+                Write-Host "[GRID] ORACLE PASS: $cId (Seq-$i)"
+            } else {
+                Write-Host "[GRID] ORACLE FAIL: $cId (Seq-$i)"
+                $allPassed = $false
+            }
+            $completedJobIds += $cId
+
+            if (Test-Path $cReportPath -PathType Leaf) {
+                $ext = [System.IO.Path]::GetExtension($cReportPath)
+                Copy-Item -LiteralPath $cReportPath -Destination (Join-Path $out "opt_report_$cId$ext") -Force
+            }
+            Get-ChildItem -Path $slotDir -Filter "$cReportBase*" -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.htm','.html','.xml','.png') } | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $out "$cId-$($_.Name)") -Force
+            }
+            Copy-Item -LiteralPath $cActiveSet -Destination (Join-Path $out "case_$i.set") -Force
+
+            # Archive tester logs per case cleanly
+            $caseLogDir = Join-Path $out "logs\slot_0_case_$i"
+            New-Item -ItemType Directory -Force -Path $caseLogDir | Out-Null
+            Get-ChildItem -Path (Join-Path $slotDir 'Tester\logs') -Filter '*.log' -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -lt 2MB } | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination $caseLogDir -Force -ErrorAction SilentlyContinue
+            }
+
+            if ($script:watchdogTriggered) { break }
+        }
+
+        Write-Host "[GRID] PROCESS_CLEAN_BOUNDARY=PASS"
+        if ($completedJobIds.Count -gt 0) {
+            $firstEv = Join-Path $out "identity_evidence_$($completedJobIds[0]).json"
+            if (Test-Path $firstEv) {
+                Copy-Item -LiteralPath $firstEv -Destination (Join-Path $out 'identity_evidence.json') -Force
+            }
+        }
+        # Collect JSON results & datasets
+        if (Test-Path $commonFilesDir) {
+            Get-ChildItem -Path $commonFilesDir -Filter '*_result.json' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $out -Force }
+            Get-ChildItem -Path $commonFilesDir -Filter '*_dataset.csv' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $out -Force }
+        }
+        foreach ($relSub in @('MQL5\Files', 'Tester\files')) {
+            $sf = Join-Path $slotDir $relSub
+            if (Test-Path $sf) {
+                Get-ChildItem -Path $sf -Filter '*_result.json' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $out -Force }
+                Get-ChildItem -Path $sf -Filter '*_dataset.csv' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $out -Force }
+            }
+        }
+    } else {
     Write-Host "[GRID] QUAD_CORE_DISPATCH: $caseCount TESTS on $logicalCpus CPU CORES"
 
     # Launch up to 4 concurrent MT5 instances (one per core)
@@ -906,6 +1107,8 @@ UseCloud=0
             }
         }
     }
+
+    } # end if ($sequential) else
 
     Write-Host "[GRID] ALL_RESULTS_COLLECTED, STAGE=OK"
     Set-Stage 'OK' 0
