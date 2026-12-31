@@ -241,6 +241,51 @@ try {
     $currency  = if ($specJson.currency) { $specJson.currency.ToString().Trim() } else { 'USD' }
     $leverage  = if ($specJson.leverage -ne $null) { $specJson.leverage.ToString().Trim() } else { '100' }
 
+    # 1b. Shared 8-pair cloud market data cache download (tiny payloads across ALL strategies!)
+    $histCacheUrl = if ($specJson.PSObject.Properties['history_cache_url'] -ne $null) { $specJson.history_cache_url.ToString().Trim() } else { '' }
+    $histCacheSha = if ($specJson.PSObject.Properties['history_cache_sha256'] -ne $null) { $specJson.history_cache_sha256.ToString().Trim() } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($histCacheUrl)) {
+        $hcPkg = Join-Path $root 'hcc_cache.7z'
+        $hcDst = Join-Path $payload 'history'
+        New-Item -ItemType Directory -Force -Path $hcDst | Out-Null
+        Write-Host "[GRID] Downloading shared history cache for $symbol..."
+        & curl.exe -s -S -k -f -L --retry 3 --retry-delay 2 -o $hcPkg $histCacheUrl
+        if (-not (Test-Path $hcPkg -PathType Leaf)) { Set-Stage 'HISTORY_CACHE_DOWNLOAD_FAILED'; throw "ERR_HISTORY_CACHE_DOWNLOAD_FAILED" }
+        if (-not [string]::IsNullOrWhiteSpace($histCacheSha)) {
+            $gotSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $hcPkg).Hash
+            if (-not $gotSha.Equals($histCacheSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Set-Stage 'HISTORY_CACHE_HASH_MISMATCH'; throw "ERR_HISTORY_CACHE_HASH_MISMATCH"
+            }
+        }
+        & $seven e $hcPkg "-o$hcDst" "*.hcc" -r -y *>$null
+        if ($LASTEXITCODE -ne 0) { Set-Stage 'HISTORY_CACHE_EXTRACT_FAILED'; throw "ERR_HISTORY_CACHE_EXTRACT_FAILED" }
+        Remove-Item -LiteralPath $hcPkg -Force -ErrorAction SilentlyContinue
+        $hcCount = @(Get-ChildItem $hcDst -Filter '*.hcc' -ErrorAction SilentlyContinue).Count
+        Write-Host "[GRID] SHARED_HISTORY_CACHE_READY: $symbol ($hcCount .hcc files)"
+    }
+
+    $ticksCacheUrl = if ($specJson.PSObject.Properties['ticks_cache_url'] -ne $null) { $specJson.ticks_cache_url.ToString().Trim() } else { '' }
+    $ticksCacheSha = if ($specJson.PSObject.Properties['ticks_cache_sha256'] -ne $null) { $specJson.ticks_cache_sha256.ToString().Trim() } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($ticksCacheUrl)) {
+        $tcPkg = Join-Path $root 'tkc_cache.7z'
+        $tcDst = Join-Path $payload "ticks\$symbol"
+        New-Item -ItemType Directory -Force -Path $tcDst | Out-Null
+        Write-Host "[GRID] Downloading shared ticks cache for $symbol..."
+        & curl.exe -s -S -k -f -L --retry 3 --retry-delay 2 -o $tcPkg $ticksCacheUrl
+        if (-not (Test-Path $tcPkg -PathType Leaf)) { Set-Stage 'TICKS_CACHE_DOWNLOAD_FAILED'; throw "ERR_TICKS_CACHE_DOWNLOAD_FAILED" }
+        if (-not [string]::IsNullOrWhiteSpace($ticksCacheSha)) {
+            $gotTSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tcPkg).Hash
+            if (-not $gotTSha.Equals($ticksCacheSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Set-Stage 'TICKS_CACHE_HASH_MISMATCH'; throw "ERR_TICKS_CACHE_HASH_MISMATCH"
+            }
+        }
+        & $seven e $tcPkg "-o$tcDst" -y *>$null
+        if ($LASTEXITCODE -ne 0) { Set-Stage 'TICKS_CACHE_EXTRACT_FAILED'; throw "ERR_TICKS_CACHE_EXTRACT_FAILED" }
+        Remove-Item -LiteralPath $tcPkg -Force -ErrorAction SilentlyContinue
+        $tcCount = @(Get-ChildItem $tcDst -Filter '*.tkc' -ErrorAction SilentlyContinue).Count
+        Write-Host "[GRID] SHARED_TICKS_CACHE_READY: $symbol ($tcCount .tkc files)"
+    }
+
     # 2. Install MT5 runtime
     $setup = Join-Path $root 's.exe'
     $downloadSuccess = $false
@@ -383,19 +428,18 @@ try {
             Write-Host "[GRID] BROKER_SYMBOLS_DEPLOYED into $($knownBases.Count) bases and $($knownTBases.Count) tester bases"
         }
 
-        # 4. Deploy broker ticks specifications
+        # 4. Deploy broker ticks specifications (lean target list to avoid 14x redundant 856MB writes)
         if (Test-Path $payloadTicks -PathType Container) {
-            foreach ($srv in $knownBases) {
+            $tickTargets = @('RoboForex-Pro', 'Default', 'MetaQuotes-Demo')
+            foreach ($srv in $tickTargets) {
                 $ticksDir = Join-Path $basesDir "$srv\ticks"
                 New-Item -ItemType Directory -Force -Path $ticksDir | Out-Null
                 Copy-Item -Path "$payloadTicks\*" -Destination $ticksDir -Recurse -Force
-            }
-            foreach ($srv in $knownTBases) {
                 $tTicksDir = Join-Path $tBasesDir "$srv\ticks"
                 New-Item -ItemType Directory -Force -Path $tTicksDir | Out-Null
                 Copy-Item -Path "$payloadTicks\*" -Destination $tTicksDir -Recurse -Force
             }
-            Write-Host "[GRID] BROKER_TICKS_DEPLOYED into $($knownBases.Count) bases and $($knownTBases.Count) tester bases"
+            Write-Host "[GRID] BROKER_TICKS_DEPLOYED into $($tickTargets.Count) primary bases and tester bases"
         }
     }
 
