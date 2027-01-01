@@ -1,0 +1,166 @@
+name: Sync XAUUSD Full Real Ticks
+on:
+  workflow_dispatch:
+    inputs:
+      package_url:
+        required: true
+        type: string
+      package_sha256:
+        required: true
+        type: string
+      start_ym:
+        required: false
+        type: string
+        default: '201501'
+      end_ym:
+        required: false
+        type: string
+        default: '202608'
+
+permissions:
+  contents: write
+
+jobs:
+  harvest-xauusd-ticks:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - name: Download & Verify Encrypted Auth Payload
+        shell: powershell
+        env:
+          GRID_KEY: ${{ secrets.GRID_LANE_KEY_00 }}
+          PKG_URL: ${{ inputs.package_url }}
+          PKG_SHA: ${{ inputs.package_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'ts'
+          $pay  = Join-Path $root 'p'
+          New-Item -ItemType Directory -Force -Path $root,$pay | Out-Null
+          $enc = Join-Path $root 'i.7z'
+          Invoke-WebRequest -Uri $env:PKG_URL -OutFile $enc -UseBasicParsing
+          $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $enc).Hash
+          if (-not $h.Equals($env:PKG_SHA, [StringComparison]::OrdinalIgnoreCase)) { throw 'SHA_MISMATCH' }
+          & "$env:ProgramFiles\7-Zip\7z.exe" x $enc "-p$($env:GRID_KEY)" "-o$pay" -y *>$null
+          if ($LASTEXITCODE -ne 0) { throw 'DECRYPT_FAILED' }
+          Remove-Item Env:GRID_KEY -ErrorAction SilentlyContinue
+          Write-Host 'AUTH_PAYLOAD_VERIFIED'
+
+      - name: Install MT5 & Download XAUUSD Real Ticks (No Early Kill)
+        shell: powershell
+        env:
+          START_YM: ${{ inputs.start_ym }}
+          END_YM: ${{ inputs.end_ym }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'ts'
+          $pay  = Join-Path $root 'p'
+          $mt5  = Join-Path $root 'mt5'
+          $setup = Join-Path $root 's.exe'
+          & curl.exe -s -S -k -f -L --retry 3 -o $setup 'https://github.com/ankarawi/windows-test-grid/releases/download/runtime-v1/mt5setup_official.exe'
+          Start-Process -FilePath $setup -ArgumentList '/auto' | Out-Null
+          $def = "$env:ProgramFiles\MetaTrader 5"
+          $dl = (Get-Date).AddMinutes(5)
+          while (-not (Test-Path "$def\terminal64.exe") -and (Get-Date) -lt $dl) { Start-Sleep -Seconds 3 }
+          Start-Sleep -Seconds 5
+          Get-Process terminal64,metatester64,s,mt5setup -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Copy-Item "$def\*" -Destination $mt5 -Recurse -Force
+          New-Item -ItemType Directory -Force -Path "$mt5\Config","$mt5\bases\RoboForex-Pro\history\XAUUSD","$mt5\bases\RoboForex-Pro\ticks\XAUUSD","$mt5\MQL5\Experts" | Out-Null
+          Copy-Item "$pay\accounts.dat" "$mt5\Config\accounts.dat" -Force
+          Copy-Item "$pay\servers.dat"  "$mt5\Config\servers.dat"  -Force
+          Copy-Item "$pay\worker.ex5"   "$mt5\MQL5\Experts\worker.ex5" -Force
+          $common = (Get-Content "$pay\common.ini" -Raw -Encoding utf8).Trim()
+          Remove-Item "$pay\*" -Force -ErrorAction SilentlyContinue
+
+          # Unpack existing 2015-2026 XAUUSD .hcc history cache
+          $hccPkg = Join-Path $root 'hcc.7z'
+          & curl.exe -s -S -k -f -L --retry 3 -o $hccPkg 'https://github.com/ankarawi/windows-test-grid/releases/download/market-data-8pairs-v1/XAUUSD_hcc_2015_2026.7z'
+          & "$env:ProgramFiles\7-Zip\7z.exe" e $hccPkg "-o$mt5\bases\RoboForex-Pro\history\XAUUSD" "*.hcc" -r -y *>$null
+          Remove-Item $hccPkg -Force -ErrorAction SilentlyContinue
+
+          # Unpack existing 202408-202608 .tkc so we only download missing older months!
+          $tkcPkg = Join-Path $root 'tkc_old.7z'
+          & curl.exe -s -S -k -f -L --retry 3 -o $tkcPkg 'https://github.com/ankarawi/windows-test-grid/releases/download/market-data-8pairs-v1/XAUUSD_tkc_202408_202608.7z'
+          & "$env:ProgramFiles\7-Zip\7z.exe" e $tkcPkg "-o$mt5\bases\RoboForex-Pro\ticks\XAUUSD" -y *>$null
+          Remove-Item $tkcPkg -Force -ErrorAction SilentlyContinue
+          Write-Host "PRELOADED_TKC=$((Get-ChildItem "$mt5\bases\RoboForex-Pro\ticks\XAUUSD\*.tkc" -ErrorAction SilentlyContinue).Count)"
+
+          # Run a Strategy Tester Model=4 window from 2015.01.01 to 2024.08.31 so MT5 downloads ALL missing .tkc!
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          $ini = @"
+          $common
+
+          [Tester]
+          Expert=worker.ex5
+          Symbol=XAUUSD
+          Period=H4
+          Deposit=10000
+          Currency=USD
+          Leverage=100
+          Model=4
+          ExecutionMode=0
+          Optimization=0
+          FromDate=2015.01.01
+          ToDate=2024.08.31
+          Report=tick_sync_report.htm
+          ReplaceReport=1
+          ShutdownTerminal=1
+          Visual=0
+          UseLocal=1
+          UseRemote=0
+          UseCloud=0
+          "@
+          [IO.File]::WriteAllText("$mt5\sync_ticks.ini", $ini, $utf8)
+          $proc = Start-Process -FilePath "$mt5\terminal64.exe" -ArgumentList @('/portable', '/config:sync_ticks.ini') -WorkingDirectory $mt5 -PassThru
+          $tickDir = "$mt5\bases\RoboForex-Pro\ticks\XAUUSD"
+          $lastCount = -1; $lastBytes = -1; $stale = 0
+          $start = Get-Date
+          while (-not $proc.HasExited -and ((Get-Date) - $start).TotalMinutes -lt 90) {
+            Start-Sleep -Seconds 30
+            $files = @(Get-ChildItem $tickDir -Filter '*.tkc' -ErrorAction SilentlyContinue)
+            $bytes = ($files | Measure-Object Length -Sum).Sum
+            $minYm = if ($files.Count -gt 0) { ($files | Sort-Object Name | Select-Object -First 1).BaseName } else { '-' }
+            $maxYm = if ($files.Count -gt 0) { ($files | Sort-Object Name | Select-Object -Last 1).BaseName } else { '-' }
+            Write-Host "[SYNC +$([int]((Get-Date)-$start).TotalSeconds)s] tkc=$($files.Count) | size=$([math]::Round($bytes/1MB,1)) MB | range=$minYm..$maxYm"
+            if ($files.Count -eq $lastCount -and $bytes -eq $lastBytes) { $stale++ } else { $stale = 0 }
+            $lastCount = $files.Count; $lastBytes = $bytes
+            # Also check Tester log for final "ticks synchronized" or "no real ticks"
+            $tlog = Get-ChildItem "$mt5\Tester\logs" -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+            if ($tlog) {
+              $txt = (Get-Content $tlog.FullName -Raw -ErrorAction SilentlyContinue)
+              if ($txt -match 'automatic testing finished' -and $stale -ge 2) { break }
+            }
+          }
+          Get-Process terminal64,metatester64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+          # Inventory EXACT downloaded .tkc range
+          $all = @(Get-ChildItem $tickDir -Filter '*.tkc' | Sort-Object Name)
+          Write-Host "=== FINAL XAUUSD .tkc INVENTORY ($($all.Count) files) ==="
+          $all | ForEach-Object { Write-Host "  $($_.Name) | $([math]::Round($_.Length/1MB,2)) MB" }
+          $minYm = if ($all.Count -gt 0) { $all[0].BaseName } else { 'NONE' }
+          $maxYm = if ($all.Count -gt 0) { $all[-1].BaseName } else { 'NONE' }
+          Write-Host "FINAL_RANGE=$minYm..$maxYm"
+
+          # Read matching Tester log lines (NO account numbers!)
+          Get-ChildItem "$mt5\Tester\logs" -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object {
+            Get-Content $_.FullName -ErrorAction SilentlyContinue | Where-Object { $_ -match 'real tick|tkc|ticks begin|no real|history quality' } | Select-Object -First 40 | ForEach-Object { Write-Host "LOG: $_" }
+          }
+
+          # Pack into <2GB chunks if >1.9GB (GitHub release asset max = 2GB!) and upload to release market-data-xauusd-full-v2
+          if ($all.Count -gt 24) {
+            $outArc = Join-Path $root "XAUUSD_tkc_${minYm}_${maxYm}.7z"
+            & "$env:ProgramFiles\7-Zip\7z.exe" a -t7z -mx=1 -v1800m $outArc "$tickDir\*.tkc" -y *>$null
+            $parts = @(Get-ChildItem $root -Filter "XAUUSD_tkc_${minYm}_${maxYm}.7z*")
+            $manifest = @()
+            foreach ($pt in $parts) {
+              $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $pt.FullName).Hash.ToLower()
+              $manifest += [PSCustomObject]@{ name=$pt.Name; size=$pt.Length; sha256=$sha }
+            }
+            $manifest | ConvertTo-Json | Set-Content (Join-Path $root 'manifest.json') -Encoding utf8
+            gh release delete 'market-data-xauusd-full-v2' -y --cleanup-tag -R ankarawi/windows-test-grid 2>$null | Out-Null
+            $uploadPaths = @($parts | ForEach-Object { $_.FullName }) + @((Join-Path $root 'manifest.json'))
+            gh release create 'market-data-xauusd-full-v2' @uploadPaths -R ankarawi/windows-test-grid --title "XAUUSD Full Ticks $minYm..$maxYm" --notes "Complete RoboForex-Pro XAUUSD real ticks ($($all.Count) monthly .tkc files)"
+            Write-Host "UPLOADED_RELEASE=market-data-xauusd-full-v2"
+          } else {
+            Write-Host "NO_NEW_TICKS_BEYOND_202408 (count=$($all.Count))"
+          }
