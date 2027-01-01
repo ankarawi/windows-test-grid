@@ -676,10 +676,11 @@ try {
     if ($caseIds.Count -eq 0) {
         $caseIds = @("case_0")
     }
-    $caseCount = [math]::Min($caseIds.Count, 4)
-    $logicalCpus = [System.Environment]::ProcessorCount
     $sequential = ($specJson.PSObject.Properties['sequential'] -ne $null -and [bool]$specJson.sequential)
     $optimization = if ($specJson.PSObject.Properties['optimization'] -ne $null) { [int]$specJson.optimization } else { 1 }
+    $maxCases = if ($sequential) { 24 } else { 4 }
+    $caseCount = [math]::Min($caseIds.Count, $maxCases)
+    $logicalCpus = [System.Environment]::ProcessorCount
 
     if ($sequential) {
         Write-Host "[GRID] SEQUENTIAL_DISPATCH: $caseCount TESTS back-to-back in slot_0 (ALL $logicalCpus CPU CORES unlocked)"
