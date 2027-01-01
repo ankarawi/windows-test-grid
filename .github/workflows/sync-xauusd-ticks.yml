@@ -64,6 +64,7 @@ jobs:
           while (-not (Test-Path "$def\terminal64.exe") -and (Get-Date) -lt $dl) { Start-Sleep -Seconds 3 }
           Start-Sleep -Seconds 5
           Get-Process terminal64,metatester64,s,mt5setup -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $mt5 | Out-Null
           Copy-Item "$def\*" -Destination $mt5 -Recurse -Force
           New-Item -ItemType Directory -Force -Path "$mt5\Config","$mt5\bases\RoboForex-Pro\history\XAUUSD","$mt5\bases\RoboForex-Pro\ticks\XAUUSD","$mt5\MQL5\Experts" | Out-Null
           Copy-Item "$pay\accounts.dat" "$mt5\Config\accounts.dat" -Force
