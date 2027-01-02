@@ -1,0 +1,187 @@
+name: Sync 3 Indices History Cache
+on:
+  workflow_dispatch:
+    inputs:
+      package_url:
+        required: true
+        type: string
+      package_sha256:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  sync-indices:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Download & Decrypt Auth Payload
+        shell: powershell
+        env:
+          GRID_KEY: ${{ secrets.GRID_LANE_KEY_00 }}
+          PKG_URL: ${{ inputs.package_url }}
+          PKG_SHA: ${{ inputs.package_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'ix'
+          $pay  = Join-Path $root 'p'
+          New-Item -ItemType Directory -Force -Path $root,$pay | Out-Null
+          $enc = Join-Path $root 'i.7z'
+          Invoke-WebRequest -Uri $env:PKG_URL -OutFile $enc -UseBasicParsing
+          $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $enc).Hash
+          if (-not $h.Equals($env:PKG_SHA, [StringComparison]::OrdinalIgnoreCase)) { throw 'SHA_MISMATCH' }
+          & "$env:ProgramFiles\7-Zip\7z.exe" x $enc "-p$($env:GRID_KEY)" "-o$pay" -y *>$null
+          if ($LASTEXITCODE -ne 0) { throw 'DECRYPT_FAILED' }
+          Remove-Item Env:GRID_KEY -ErrorAction SilentlyContinue
+          Write-Host 'AUTH_PAYLOAD_VERIFIED'
+
+      - name: Probe & Sync GDAXIm, ND100m, SP500m
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'ix'
+          $pay  = Join-Path $root 'p'
+          $mt5  = Join-Path $root 'mt5'
+          $setup = Join-Path $root 's.exe'
+          & curl.exe -s -S -k -f -L --retry 3 -o $setup 'https://github.com/ankarawi/windows-test-grid/releases/download/runtime-v1/mt5setup_official.exe'
+          Start-Process -FilePath $setup -ArgumentList '/auto' | Out-Null
+          $def = "$env:ProgramFiles\MetaTrader 5"
+          $dl = (Get-Date).AddMinutes(5)
+          while (-not (Test-Path "$def\terminal64.exe") -and (Get-Date) -lt $dl) { Start-Sleep -Seconds 3 }
+          Start-Sleep -Seconds 5
+          Get-Process terminal64,metatester64,s,mt5setup -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $mt5 | Out-Null
+          Copy-Item "$def\*" -Destination $mt5 -Recurse -Force
+          New-Item -ItemType Directory -Force -Path "$mt5\Config","$mt5\MQL5\Experts","$mt5\MQL5\Scripts","$mt5\MQL5\Files" | Out-Null
+          Copy-Item "$pay\accounts.dat" "$mt5\Config\accounts.dat" -Force
+          Copy-Item "$pay\servers.dat"  "$mt5\Config\servers.dat"  -Force
+          Copy-Item "$pay\worker.ex5"   "$mt5\MQL5\Experts\worker.ex5" -Force
+          $common = (Get-Content "$pay\common.ini" -Raw -Encoding utf8).Trim()
+          Remove-Item "$pay\*" -Force -ErrorAction SilentlyContinue
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+
+          $mq5 = @'
+          #property strict
+          void OnStart() {
+            int fh = FileOpen("indices_probe.txt", FILE_WRITE|FILE_TXT|FILE_ANSI);
+            string syms[3] = {"GDAXIm", "ND100m", "SP500m"};
+            for (int i = 0; i < 3; i++) {
+              string s = syms[i];
+              ResetLastError();
+              bool sel = SymbolSelect(s, true);
+              int eSel = GetLastError();
+              bool ex = SymbolInfoInteger(s, SYMBOL_EXIST) != 0;
+              long tm = SymbolInfoInteger(s, SYMBOL_TRADE_MODE);
+              long dig = SymbolInfoInteger(s, SYMBOL_DIGITS);
+              double pt = SymbolInfoDouble(s, SYMBOL_POINT);
+              double ts = SymbolInfoDouble(s, SYMBOL_TRADE_TICK_SIZE);
+              double tv = SymbolInfoDouble(s, SYMBOL_TRADE_TICK_VALUE);
+              double cs = SymbolInfoDouble(s, SYMBOL_TRADE_CONTRACT_SIZE);
+              double vmin = SymbolInfoDouble(s, SYMBOL_VOLUME_MIN);
+              double vstep = SymbolInfoDouble(s, SYMBOL_VOLUME_STEP);
+              string cb = SymbolInfoString(s, SYMBOL_CURRENCY_BASE);
+              string cp = SymbolInfoString(s, SYMBOL_CURRENCY_PROFIT);
+              string cm = SymbolInfoString(s, SYMBOL_CURRENCY_MARGIN);
+              string path = SymbolInfoString(s, SYMBOL_PATH);
+              int copiedM1 = -1, errM1 = 0, copiedH1 = -1, errH1 = 0;
+              datetime fM1 = 0, lM1 = 0, fH1 = 0, lH1 = 0;
+              MqlRates r[];
+              for (int a = 0; a < 5; a++) {
+                ResetLastError();
+                copiedM1 = CopyRates(s, PERIOD_M1, D'2015.01.01 00:00', D'2026.08.31 23:59', r);
+                errM1 = GetLastError();
+                if (copiedM1 > 100) { fM1 = r[0].time; lM1 = r[copiedM1-1].time; break; }
+                Sleep(4000);
+              }
+              ArrayFree(r);
+              for (int a = 0; a < 3; a++) {
+                ResetLastError();
+                copiedH1 = CopyRates(s, PERIOD_H1, D'2015.01.01 00:00', D'2026.08.31 23:59', r);
+                errH1 = GetLastError();
+                if (copiedH1 > 10) { fH1 = r[0].time; lH1 = r[copiedH1-1].time; break; }
+                Sleep(3000);
+              }
+              datetime sfdM1 = (datetime)SeriesInfoInteger(s, PERIOD_M1, SERIES_FIRSTDATE);
+              datetime sfdH1 = (datetime)SeriesInfoInteger(s, PERIOD_H1, SERIES_FIRSTDATE);
+              string line = StringFormat("SYM=%s|exist=%d|sel=%d(e%d)|tm=%I64d|dig=%I64d|pt=%.6f|ts=%.6f|tv=%.6f|cs=%.2f|vmin=%.4f|vstep=%.4f|cb=%s|cp=%s|cm=%s|path=%s|M1=%d(e%d,%s..%s,first=%s)|H1=%d(e%d,%s..%s,first=%s)",
+                s, ex?1:0, sel?1:0, eSel, tm, dig, pt, ts, tv, cs, vmin, vstep, cb, cp, cm, path,
+                copiedM1, errM1, TimeToString(fM1), TimeToString(lM1), TimeToString(sfdM1),
+                copiedH1, errH1, TimeToString(fH1), TimeToString(lH1), TimeToString(sfdH1));
+              Print(line);
+              if (fh != INVALID_HANDLE) FileWrite(fh, line);
+            }
+            if (fh != INVALID_HANDLE) FileClose(fh);
+          }
+          '@
+          $scPath = "$mt5\MQL5\Scripts\probe_indices.mq5"
+          [IO.File]::WriteAllText($scPath, $mq5, $utf8)
+          Start-Process -FilePath "$mt5\metaeditor64.exe" -ArgumentList @('/portable', "/compile:`"$scPath`"", "/log:`"$root\comp.log`"") -Wait | Out-Null
+          if (-not (Test-Path "$mt5\MQL5\Scripts\probe_indices.ex5")) {
+            Write-Host (Get-Content "$root\comp.log" -Raw)
+            throw "PROBE_COMPILE_FAILED"
+          }
+          $pIni = "$common`r`n`r`n[StartUp]`r`nScript=probe_indices`r`nSymbol=EURUSD`r`nPeriod=H1`r`nShutdownTerminal=1`r`n"
+          [IO.File]::WriteAllText("$mt5\probe.ini", $pIni, $utf8)
+          $pr = Start-Process -FilePath "$mt5\terminal64.exe" -ArgumentList @('/portable', "/config:`"$mt5\probe.ini`"") -WorkingDirectory $mt5 -PassThru
+          $dl2 = (Get-Date).AddMinutes(8)
+          while (-not $pr.HasExited -and (Get-Date) -lt $dl2) { Start-Sleep -Seconds 3 }
+          Get-Process terminal64,metatester64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+          $outTxt = "$mt5\MQL5\Files\indices_probe.txt"
+          Write-Host "=== PROBE OUTPUT ==="
+          if (Test-Path $outTxt) { Get-Content $outTxt | ForEach-Object { Write-Host $_ } } else { Write-Host "NO_PROBE_FILE" }
+
+          Write-Host "=== MQL5 LOG TAIL ==="
+          Get-ChildItem "$mt5\MQL5\Logs" -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Tail 20 | ForEach-Object { Write-Host $_ } }
+
+          $relTag = 'market-data-phase2-v1'
+          $manifestAssets = @()
+          foreach ($sym in @('GDAXIm','ND100m','SP500m')) {
+            $hDir = "$mt5\bases\RoboForex-Pro\history\$sym"
+            $hccs = @(Get-ChildItem $hDir -Filter '*.hcc' -ErrorAction SilentlyContinue | Sort-Object Name)
+            Write-Host "AFTER_SCRIPT $sym : hcc=$($hccs.Count)"
+            if ($hccs.Count -eq 0) {
+              # Also try Tester sync after Market Watch selection
+              $tIni = "$common`r`n`r`n[Tester]`r`nExpert=worker.ex5`r`nSymbol=$sym`r`nPeriod=M1`r`nDeposit=10000`r`nCurrency=USD`r`nLeverage=100`r`nModel=2`r`nExecutionMode=0`r`nOptimization=0`r`nFromDate=2015.01.01`r`nToDate=2026.08.31`r`nReport=sync_$sym.htm`r`nReplaceReport=1`r`nShutdownTerminal=1`r`nVisual=0`r`nUseLocal=1`r`nUseRemote=0`r`nUseCloud=0`r`n"
+              [IO.File]::WriteAllText("$mt5\sync_$sym.ini", $tIni, $utf8)
+              $p2 = Start-Process -FilePath "$mt5\terminal64.exe" -ArgumentList @('/portable', "/config:`"$mt5\sync_$sym.ini`"") -WorkingDirectory $mt5 -PassThru
+              $dl3 = (Get-Date).AddMinutes(8)
+              while (-not $p2.HasExited -and (Get-Date) -lt $dl3) { Start-Sleep -Seconds 5 }
+              Get-Process terminal64,metatester64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+              $hccs = @(Get-ChildItem $hDir -Filter '*.hcc' -ErrorAction SilentlyContinue | Sort-Object Name)
+              Write-Host "AFTER_TESTER $sym : hcc=$($hccs.Count)"
+            }
+            if ($hccs.Count -gt 0) {
+              $minY = $hccs[0].BaseName; $maxY = $hccs[-1].BaseName
+              $arc = Join-Path $root "${sym}_hcc_2015_2026.7z"
+              & "$env:ProgramFiles\7-Zip\7z.exe" a -t7z -mx=5 $arc "$hDir\*.hcc" -y *>$null
+              $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $arc).Hash.ToLower()
+              $sz = (Get-Item $arc).Length
+              gh release upload $relTag $arc -R ankarawi/windows-test-grid --clobber | Out-Null
+              $manifestAssets += [PSCustomObject]@{
+                key=$sym; symbol=$sym; hcc_count=$hccs.Count; range="$minY..$maxY";
+                hcc_url="https://github.com/ankarawi/windows-test-grid/releases/download/$relTag/${sym}_hcc_2015_2026.7z";
+                hcc_sha256=$sha; hcc_size_bytes=$sz
+              }
+              Remove-Item $arc -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Write-Host "=== TESTER LOG TAIL (redacted) ==="
+          Get-ChildItem "$mt5\Tester\logs" -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object {
+            Get-Content $_.FullName -Tail 30 | Where-Object { $_ -notmatch '\b\d{6,}\b|login|account|password' } | ForEach-Object { Write-Host $_ }
+          }
+          Write-Host "=== TERMINAL LOG TAIL (GDAXIm/ND100m/SP500m) ==="
+          Get-ChildItem "$mt5\Logs" -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object {
+            Get-Content $_.FullName | Select-String -Pattern "GDAXIm|ND100m|SP500m|history|symbol|synchronized" | Select-Object -Last 30 | ForEach-Object { Write-Host $_.Line }
+          }
+          if (Test-Path $outTxt) {
+            gh release upload $relTag $outTxt -R ankarawi/windows-test-grid --clobber | Out-Null
+          }
+          $manOut = Join-Path $root 'indices_market_data_manifest.json'
+          $manifestAssets | ConvertTo-Json -Depth 4 | Set-Content $manOut -Encoding utf8
+          gh release upload $relTag $manOut -R ankarawi/windows-test-grid --clobber | Out-Null
+          Write-Host "INDICES_SYNC_DONE: uploaded=$($manifestAssets.Count)/3"
