@@ -879,6 +879,12 @@ UseCloud=0
                 Get-ChildItem -Path $sf -Filter '*_dataset.csv' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $out -Force }
             }
         }
+        $slotTesterDir = Join-Path $slotDir 'Tester'
+        if (Test-Path $slotTesterDir -PathType Container) {
+            Get-ChildItem -Path $slotTesterDir -Filter '*_dataset.csv' -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $out $_.Name) -Force
+            }
+        }
     } else {
     Write-Host "[GRID] QUAD_CORE_DISPATCH: $caseCount TESTS on $logicalCpus CPU CORES"
 
