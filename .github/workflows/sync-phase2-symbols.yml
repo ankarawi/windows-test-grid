@@ -1,0 +1,192 @@
+name: Sync Phase 2 Symbols & History Cache
+on:
+  workflow_dispatch:
+    inputs:
+      package_url:
+        required: true
+        type: string
+      package_sha256:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  discover-and-cache:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - name: Download & Decrypt Auth Payload
+        shell: powershell
+        env:
+          GRID_KEY: ${{ secrets.GRID_LANE_KEY_00 }}
+          PKG_URL: ${{ inputs.package_url }}
+          PKG_SHA: ${{ inputs.package_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'p2'
+          $pay  = Join-Path $root 'p'
+          New-Item -ItemType Directory -Force -Path $root,$pay | Out-Null
+          $enc = Join-Path $root 'i.7z'
+          Invoke-WebRequest -Uri $env:PKG_URL -OutFile $enc -UseBasicParsing
+          $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $enc).Hash
+          if (-not $h.Equals($env:PKG_SHA, [StringComparison]::OrdinalIgnoreCase)) { throw 'SHA_MISMATCH' }
+          & "$env:ProgramFiles\7-Zip\7z.exe" x $enc "-p$($env:GRID_KEY)" "-o$pay" -y *>$null
+          if ($LASTEXITCODE -ne 0) { throw 'DECRYPT_FAILED' }
+          Remove-Item Env:GRID_KEY -ErrorAction SilentlyContinue
+          Write-Host 'AUTH_PAYLOAD_VERIFIED'
+
+      - name: Install MT5, Discover Exact Broker Symbols, Download 2015-2026 History
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'p2'
+          $pay  = Join-Path $root 'p'
+          $mt5  = Join-Path $root 'mt5'
+          $setup = Join-Path $root 's.exe'
+          & curl.exe -s -S -k -f -L --retry 3 -o $setup 'https://github.com/ankarawi/windows-test-grid/releases/download/runtime-v1/mt5setup_official.exe'
+          Start-Process -FilePath $setup -ArgumentList '/auto' | Out-Null
+          $def = "$env:ProgramFiles\MetaTrader 5"
+          $dl = (Get-Date).AddMinutes(5)
+          while (-not (Test-Path "$def\terminal64.exe") -and (Get-Date) -lt $dl) { Start-Sleep -Seconds 3 }
+          Start-Sleep -Seconds 5
+          Get-Process terminal64,metatester64,s,mt5setup -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $mt5 | Out-Null
+          Copy-Item "$def\*" -Destination $mt5 -Recurse -Force
+          New-Item -ItemType Directory -Force -Path "$mt5\Config","$mt5\MQL5\Experts","$mt5\MQL5\Scripts","$mt5\MQL5\Files" | Out-Null
+          Copy-Item "$pay\accounts.dat" "$mt5\Config\accounts.dat" -Force
+          Copy-Item "$pay\servers.dat"  "$mt5\Config\servers.dat"  -Force
+          Copy-Item "$pay\worker.ex5"   "$mt5\MQL5\Experts\worker.ex5" -Force
+          $common = (Get-Content "$pay\common.ini" -Raw -Encoding utf8).Trim()
+          Remove-Item "$pay\*" -Force -ErrorAction SilentlyContinue
+
+          # Compile a tiny MQL5 Script that dumps ALL broker symbols (name + path + description + digits + contract)
+          $mq5 = @"
+          #property strict
+          void OnStart()
+          {
+             int total = SymbolsTotal(false);
+             int h = FileOpen("all_symbols.tsv", FILE_WRITE|FILE_TXT|FILE_ANSI);
+             if(h != INVALID_HANDLE)
+             {
+                FileWriteString(h, "name\tpath\tdescription\tdigits\tcontract\r\n");
+                for(int i=0;i<total;i++)
+                {
+                   string nm = SymbolName(i, false);
+                   string pth = SymbolInfoString(nm, SYMBOL_PATH);
+                   string dsc = SymbolInfoString(nm, SYMBOL_DESCRIPTION);
+                   long dig = SymbolInfoInteger(nm, SYMBOL_DIGITS);
+                   double cs = SymbolInfoDouble(nm, SYMBOL_TRADE_CONTRACT_SIZE);
+                   FileWriteString(h, nm + "\t" + pth + "\t" + dsc + "\t" + IntegerToString(dig) + "\t" + DoubleToString(cs, 2) + "\r\n");
+                }
+                FileClose(h);
+             }
+             TerminalClose(0);
+          }
+          "@
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          [IO.File]::WriteAllText("$mt5\MQL5\Scripts\dump_syms.mq5", $mq5, $utf8)
+          $cp = Start-Process -FilePath "$mt5\MetaEditor64.exe" -ArgumentList @('/portable', "/compile:`"$mt5\MQL5\Scripts\dump_syms.mq5`"", "/inc:`"$mt5\MQL5`"", "/log:`"$root\ds.log`"") -Wait -PassThru
+          if (-not (Test-Path "$mt5\MQL5\Scripts\dump_syms.ex5")) {
+            Write-Host (Get-Content "$root\ds.log" -Raw -ErrorAction SilentlyContinue)
+            throw 'DUMP_SYMS_COMPILE_FAILED'
+          }
+          # Run dump_syms on live RoboForex-Pro demo
+          $ini1 = "$common`r`n`r`n[StartUp]`r`nScript=dump_syms`r`nSymbol=EURUSD`r`nPeriod=H1`r`nShutdownTerminal=1`r`n"
+          [IO.File]::WriteAllText("$mt5\dump.ini", $ini1, $utf8)
+          $p1 = Start-Process -FilePath "$mt5\terminal64.exe" -ArgumentList @('/portable', '/config:dump.ini') -WorkingDirectory $mt5 -PassThru
+          $d1 = (Get-Date).AddMinutes(4)
+          while (-not $p1.HasExited -and (Get-Date) -lt $d1) {
+            if (Test-Path "$mt5\MQL5\Files\all_symbols.tsv") { Start-Sleep -Seconds 3; break }
+            Start-Sleep -Seconds 3
+          }
+          Get-Process terminal64,metatester64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          $symFile = "$mt5\MQL5\Files\all_symbols.tsv"
+          if (-not (Test-Path $symFile)) { throw 'ALL_SYMBOLS_TSV_MISSING' }
+          $allRows = Import-Csv -Delimiter "`t" -Path $symFile
+          Write-Host "TOTAL_BROKER_SYMBOLS=$($allRows.Count)"
+
+          # Match requested targets cleanly (Crosses + Silver + Oil/Brent + 4 Indices)
+          $targets = @(
+            @{ key='GBPJPY'; rx='^GBPJPY$' },
+            @{ key='EURJPY'; rx='^EURJPY$' },
+            @{ key='GBPAUD'; rx='^GBPAUD$' },
+            @{ key='GBPNZD'; rx='^GBPNZD$' },
+            @{ key='EURAUD'; rx='^EURAUD$' },
+            @{ key='EURNZD'; rx='^EURNZD$' },
+            @{ key='CADJPY'; rx='^CADJPY$' },
+            @{ key='CHFJPY'; rx='^CHFJPY$' },
+            @{ key='XAGUSD'; rx='^XAGUSD$' },
+            @{ key='OIL';    rx='^(XTIUSD|WTI|USOIL|CL|CrudeOil|Oil|USOil|WTIUSD)$' },
+            @{ key='BRENT';  rx='^(XBRUSD|BRENT|UKOIL|Brent|UKOil|BRN|BrentOil)$' },
+            @{ key='US30';   rx='^(US30|DJ30|WS30|DJI|US30Cash|WallSt30|YM)$' },
+            @{ key='NAS100'; rx='^(NAS100|USTEC|NDX|NQ100|US100|NAS100Cash|NQ|USTech100)$' },
+            @{ key='GER40';  rx='^(GER40|DE40|DAX|GER30|DE30|DE40Cash|GER40Cash)$' },
+            @{ key='US500';  rx='^(US500|SP500|SPX500|SPX|US500Cash|ES)$' }
+          )
+          Write-Host "=== OIL/BRENT/INDEX CANDIDATES IN BROKER ==="
+          $allRows | Where-Object { $_.name -match 'OIL|WTI|BRENT|XTI|XBR|US30|DJ|WS30|NAS|TEC|NDX|GER|DE40|DAX|SP500|SPX|US500|US100|XAG' -or $_.path -match 'Energ|Indic|Index|Metal' } | ForEach-Object {
+            Write-Host "  CAND: $($_.name) | $($_.path) | $($_.description) | dig=$($_.digits) | cs=$($_.contract)"
+          }
+
+          $resolved = @()
+          foreach ($t in $targets) {
+            $m = $allRows | Where-Object { $_.name -match $t.rx } | Select-Object -First 1
+            if ($m) {
+              $resolved += [PSCustomObject]@{ key=$t.key; broker_symbol=$m.name; path=$m.path; desc=$m.description; digits=$m.digits; contract=$m.contract }
+              Write-Host "RESOLVED: $($t.key) -> $($m.name) ($($m.description))"
+            } else {
+              # Fuzzy fallback log only
+              Write-Host "UNRESOLVED_EXACT: $($t.key)"
+            }
+          }
+
+          # Upload catalog + resolved immediately so even if downloads take long, we have exact names!
+          $catOut = Join-Path $root 'broker_symbols_catalog.json'
+          [PSCustomObject]@{ total=$allRows.Count; resolved=$resolved; oil_index_candidates=@($allRows | Where-Object { $_.name -match 'OIL|WTI|BRENT|XTI|XBR|US30|DJ|WS30|NAS|TEC|NDX|GER|DE40|DAX|SP500|SPX|US500|US100|XAG' -or $_.path -match 'Energ|Indic|Index|Metal' }) } | ConvertTo-Json -Depth 5 | Set-Content $catOut -Encoding utf8
+
+          # Download 2015-2026 .hcc for every resolved symbol via fast Model=1 H4 test (forces full M1->H4 .hcc sync!)
+          $manifestAssets = @()
+          $relTag = 'market-data-phase2-v1'
+          gh release view $relTag -R ankarawi/windows-test-grid *>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $relTag -R ankarawi/windows-test-grid --title "Phase-2 Market Data Cache (Crosses, Silver, Oil, Indices)" --notes "RoboForex-Pro 2015-2026 .hcc cache" | Out-Null
+          }
+          gh release upload $relTag $catOut $symFile -R ankarawi/windows-test-grid --clobber | Out-Null
+
+          foreach ($item in $resolved) {
+            $sym = $item.broker_symbol
+            $hDir = "$mt5\bases\RoboForex-Pro\history\$sym"
+            New-Item -ItemType Directory -Force -Path $hDir | Out-Null
+            $tIni = "$common`r`n`r`n[Tester]`r`nExpert=worker.ex5`r`nSymbol=$sym`r`nPeriod=M1`r`nDeposit=10000`r`nCurrency=USD`r`nLeverage=100`r`nModel=2`r`nExecutionMode=0`r`nOptimization=0`r`nFromDate=2015.01.01`r`nToDate=2026.08.31`r`nReport=sync_$sym.htm`r`nReplaceReport=1`r`nShutdownTerminal=1`r`nVisual=0`r`nUseLocal=1`r`nUseRemote=0`r`nUseCloud=0`r`n"
+            [IO.File]::WriteAllText("$mt5\sync_$sym.ini", $tIni, $utf8)
+            $p = Start-Process -FilePath "$mt5\terminal64.exe" -ArgumentList @('/portable', "/config:sync_$sym.ini") -WorkingDirectory $mt5 -PassThru
+            $dl2 = (Get-Date).AddMinutes(8)
+            while (-not $p.HasExited -and (Get-Date) -lt $dl2) { Start-Sleep -Seconds 5 }
+            Get-Process terminal64,metatester64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            $hccs = @(Get-ChildItem $hDir -Filter '*.hcc' -ErrorAction SilentlyContinue | Sort-Object Name)
+            $totB = ($hccs | Measure-Object Length -Sum).Sum
+            $minY = if ($hccs.Count -gt 0) { $hccs[0].BaseName } else { '-' }
+            $maxY = if ($hccs.Count -gt 0) { $hccs[-1].BaseName } else { '-' }
+            Write-Host "SYNCED $sym ($($item.key)): hcc=$($hccs.Count) | range=$minY..$maxY | $([math]::Round($totB/1MB,2)) MB"
+            if ($hccs.Count -gt 0) {
+              $arc = Join-Path $root "${sym}_hcc_2015_2026.7z"
+              & "$env:ProgramFiles\7-Zip\7z.exe" a -t7z -mx=5 $arc "$hDir\*.hcc" -y *>$null
+              $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $arc).Hash.ToLower()
+              $sz = (Get-Item $arc).Length
+              gh release upload $relTag $arc -R ankarawi/windows-test-grid --clobber | Out-Null
+              $manifestAssets += [PSCustomObject]@{
+                key=$item.key; symbol=$sym; hcc_count=$hccs.Count; range="$minY..$maxY";
+                hcc_url="https://github.com/ankarawi/windows-test-grid/releases/download/$relTag/${sym}_hcc_2015_2026.7z";
+                hcc_sha256=$sha; hcc_size_bytes=$sz
+              }
+              Remove-Item $arc -Force -ErrorAction SilentlyContinue
+            }
+          }
+          $manOut = Join-Path $root 'phase2_market_data_manifest.json'
+          $manifestAssets | ConvertTo-Json -Depth 4 | Set-Content $manOut -Encoding utf8
+          gh release upload $relTag $manOut -R ankarawi/windows-test-grid --clobber | Out-Null
+          Write-Host "PHASE2_CACHE_DONE: uploaded=$($manifestAssets.Count)/$($resolved.Count)"
