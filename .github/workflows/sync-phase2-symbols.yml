@@ -37,7 +37,7 @@ jobs:
           Remove-Item Env:GRID_KEY -ErrorAction SilentlyContinue
           Write-Host 'AUTH_PAYLOAD_VERIFIED'
 
-      - name: Install MT5, Discover Exact Broker Symbols, Download 2015-2026 History
+      - name: Install MT5, Discover Exact CFD Symbols, Download 2015-2026 History
         shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,7 +63,6 @@ jobs:
           $common = (Get-Content "$pay\common.ini" -Raw -Encoding utf8).Trim()
           Remove-Item "$pay\*" -Force -ErrorAction SilentlyContinue
 
-          # Compile a tiny MQL5 Script that dumps ALL broker symbols (name + path + description + digits + contract)
           $mq5 = @"
           #property strict
           void OnStart()
@@ -89,12 +88,8 @@ jobs:
           "@
           $utf8 = New-Object System.Text.UTF8Encoding($false)
           [IO.File]::WriteAllText("$mt5\MQL5\Scripts\dump_syms.mq5", $mq5, $utf8)
-          $cp = Start-Process -FilePath "$mt5\MetaEditor64.exe" -ArgumentList @('/portable', "/compile:`"$mt5\MQL5\Scripts\dump_syms.mq5`"", "/inc:`"$mt5\MQL5`"", "/log:`"$root\ds.log`"") -Wait -PassThru
-          if (-not (Test-Path "$mt5\MQL5\Scripts\dump_syms.ex5")) {
-            Write-Host (Get-Content "$root\ds.log" -Raw -ErrorAction SilentlyContinue)
-            throw 'DUMP_SYMS_COMPILE_FAILED'
-          }
-          # Run dump_syms on live RoboForex-Pro demo
+          Start-Process -FilePath "$mt5\MetaEditor64.exe" -ArgumentList @('/portable', "/compile:`"$mt5\MQL5\Scripts\dump_syms.mq5`"", "/inc:`"$mt5\MQL5`"", "/log:`"$root\ds.log`"") -Wait -PassThru | Out-Null
+          if (-not (Test-Path "$mt5\MQL5\Scripts\dump_syms.ex5")) { throw 'DUMP_SYMS_COMPILE_FAILED' }
           $ini1 = "$common`r`n`r`n[StartUp]`r`nScript=dump_syms`r`nSymbol=EURUSD`r`nPeriod=H1`r`nShutdownTerminal=1`r`n"
           [IO.File]::WriteAllText("$mt5\dump.ini", $ini1, $utf8)
           $p1 = Start-Process -FilePath "$mt5\terminal64.exe" -ArgumentList @('/portable', '/config:dump.ini') -WorkingDirectory $mt5 -PassThru
@@ -105,58 +100,55 @@ jobs:
           }
           Get-Process terminal64,metatester64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           $symFile = "$mt5\MQL5\Files\all_symbols.tsv"
-          if (-not (Test-Path $symFile)) { throw 'ALL_SYMBOLS_TSV_MISSING' }
           $allRows = Import-Csv -Delimiter "`t" -Path $symFile
           Write-Host "TOTAL_BROKER_SYMBOLS=$($allRows.Count)"
 
-          # Match requested targets cleanly (Crosses + Silver + Oil/Brent + 4 Indices)
-          $targets = @(
-            @{ key='GBPJPY'; rx='^GBPJPY$' },
-            @{ key='EURJPY'; rx='^EURJPY$' },
-            @{ key='GBPAUD'; rx='^GBPAUD$' },
-            @{ key='GBPNZD'; rx='^GBPNZD$' },
-            @{ key='EURAUD'; rx='^EURAUD$' },
-            @{ key='EURNZD'; rx='^EURNZD$' },
-            @{ key='CADJPY'; rx='^CADJPY$' },
-            @{ key='CHFJPY'; rx='^CHFJPY$' },
-            @{ key='XAGUSD'; rx='^XAGUSD$' },
-            @{ key='OIL';    rx='^(XTIUSD|WTI|USOIL|CL|CrudeOil|Oil|USOil|WTIUSD)$' },
-            @{ key='BRENT';  rx='^(XBRUSD|BRENT|UKOIL|Brent|UKOil|BRN|BrentOil)$' },
-            @{ key='US30';   rx='^(US30|DJ30|WS30|DJI|US30Cash|WallSt30|YM)$' },
-            @{ key='NAS100'; rx='^(NAS100|USTEC|NDX|NQ100|US100|NAS100Cash|NQ|USTech100)$' },
-            @{ key='GER40';  rx='^(GER40|DE40|DAX|GER30|DE30|DE40Cash|GER40Cash)$' },
-            @{ key='US500';  rx='^(US500|SP500|SPX500|SPX|US500Cash|ES)$' }
-          )
-          Write-Host "=== OIL/BRENT/INDEX CANDIDATES IN BROKER ==="
-          $allRows | Where-Object { $_.name -match 'OIL|WTI|BRENT|XTI|XBR|US30|DJ|WS30|NAS|TEC|NDX|GER|DE40|DAX|SP500|SPX|US500|US100|XAG' -or $_.path -match 'Energ|Indic|Index|Metal' } | ForEach-Object {
-            Write-Host "  CAND: $($_.name) | $($_.path) | $($_.description) | dig=$($_.digits) | cs=$($_.contract)"
+          # Dump top-level symbol groups so we see EVERY non-stock category!
+          $groups = $allRows | ForEach-Object { ($_.path -split '\\')[0] } | Group-Object | Sort-Object Name
+          Write-Host "=== TOP GROUPS ==="
+          $groups | ForEach-Object { Write-Host "  GROUP: $($_.Name) ($($_.Count))" }
+
+          # Strictly filter out Stocks and ETFs!
+          $nonStock = @($allRows | Where-Object { $_.path -notmatch '\\Stock\\|\\ETF\\|^Nasdaq\\|^NYSE\\|^US Stocks|^EU Stocks|^Stocks' })
+          Write-Host "=== ALL NON-STOCK INDEX/ENERGY/OIL/COMMODITY SYMBOLS ==="
+          $nonStock | Where-Object { $_.path -notmatch '^Forex\\|^Crypto' } | ForEach-Object {
+            Write-Host "  NONSTK: $($_.name) | $($_.path) | $($_.description) | dig=$($_.digits) | cs=$($_.contract)"
           }
 
           $resolved = @()
-          foreach ($t in $targets) {
-            $m = $allRows | Where-Object { $_.name -match $t.rx } | Select-Object -First 1
+          $exactFx = @('GBPJPY','EURJPY','GBPAUD','GBPNZD','EURAUD','EURNZD','CADJPY','CHFJPY','XAGUSD','GDAXIm','ND100m','SP500m')
+          foreach ($s in $exactFx) {
+            $m = $nonStock | Where-Object { $_.name -eq $s } | Select-Object -First 1
             if ($m) {
-              $resolved += [PSCustomObject]@{ key=$t.key; broker_symbol=$m.name; path=$m.path; desc=$m.description; digits=$m.digits; contract=$m.contract }
-              Write-Host "RESOLVED: $($t.key) -> $($m.name) ($($m.description))"
-            } else {
-              # Fuzzy fallback log only
-              Write-Host "UNRESOLVED_EXACT: $($t.key)"
+              $resolved += [PSCustomObject]@{ key=$s; broker_symbol=$m.name; path=$m.path; desc=$m.description; digits=$m.digits; contract=$m.contract }
             }
           }
+          # Resolve Dow Jones, WTI Oil, Brent strictly inside $nonStock!
+          $dow = $nonStock | Where-Object { $_.path -match '^Indexes\\' -and ($_.description -match 'Dow|WS30|Wall|US\s*30|DJI' -or $_.name -match 'WS30|US30|DJ30|DOW|DJI') } | Select-Object -First 1
+          if ($dow) { $resolved += [PSCustomObject]@{ key='DOW'; broker_symbol=$dow.name; path=$dow.path; desc=$dow.description; digits=$dow.digits; contract=$dow.contract } }
+          $wti = $nonStock | Where-Object { ($_.path -notmatch '^Forex\\') -and ($_.description -match 'WTI|Crude|West Texas|Light Sweet' -or $_.name -match 'WTI|XTI|USOIL|USOil|CL\.|OIL') -and ($_.description -notmatch 'Brent|UK') } | Select-Object -First 1
+          if ($wti) { $resolved += [PSCustomObject]@{ key='OIL'; broker_symbol=$wti.name; path=$wti.path; desc=$wti.description; digits=$wti.digits; contract=$wti.contract } }
+          $brent = $nonStock | Where-Object { ($_.path -notmatch '^Forex\\') -and ($_.description -match 'Brent|North Sea|UK\s*Oil' -or $_.name -match 'BRENT|XBR|UKOIL|UKOil|BRN') } | Select-Object -First 1
+          if ($brent) { $resolved += [PSCustomObject]@{ key='BRENT'; broker_symbol=$brent.name; path=$brent.path; desc=$brent.description; digits=$brent.digits; contract=$brent.contract } }
 
-          # Upload catalog + resolved immediately so even if downloads take long, we have exact names!
+          Write-Host "=== FINAL RESOLVED ($($resolved.Count)) ==="
+          $resolved | ForEach-Object { Write-Host "  RES: $($_.key) -> $($_.broker_symbol) | $($_.path) | $($_.desc)" }
+
           $catOut = Join-Path $root 'broker_symbols_catalog.json'
-          [PSCustomObject]@{ total=$allRows.Count; resolved=$resolved; oil_index_candidates=@($allRows | Where-Object { $_.name -match 'OIL|WTI|BRENT|XTI|XBR|US30|DJ|WS30|NAS|TEC|NDX|GER|DE40|DAX|SP500|SPX|US500|US100|XAG' -or $_.path -match 'Energ|Indic|Index|Metal' }) } | ConvertTo-Json -Depth 5 | Set-Content $catOut -Encoding utf8
+          [PSCustomObject]@{ total=$allRows.Count; resolved=$resolved; nonstock_other=@($nonStock | Where-Object { $_.path -notmatch '^Forex\\' }) } | ConvertTo-Json -Depth 5 | Set-Content $catOut -Encoding utf8
 
-          # Download 2015-2026 .hcc for every resolved symbol via fast Model=1 H4 test (forces full M1->H4 .hcc sync!)
-          $manifestAssets = @()
+          # Create release safely (PS5/gh native stderr must not abort!)
           $relTag = 'market-data-phase2-v1'
+          $ErrorActionPreference = 'Continue'
           gh release view $relTag -R ankarawi/windows-test-grid *>$null
-          if ($LASTEXITCODE -ne 0) {
+          $relExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+          if (-not $relExists) {
             gh release create $relTag -R ankarawi/windows-test-grid --title "Phase-2 Market Data Cache (Crosses, Silver, Oil, Indices)" --notes "RoboForex-Pro 2015-2026 .hcc cache" | Out-Null
           }
           gh release upload $relTag $catOut $symFile -R ankarawi/windows-test-grid --clobber | Out-Null
 
+          $manifestAssets = @()
           foreach ($item in $resolved) {
             $sym = $item.broker_symbol
             $hDir = "$mt5\bases\RoboForex-Pro\history\$sym"
